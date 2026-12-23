@@ -834,6 +834,7 @@ dependencies = [
  "backoff",
  "chrono",
  "dirs",
+ "libc",
  "rmcp",
  "schemars",
  "serde",

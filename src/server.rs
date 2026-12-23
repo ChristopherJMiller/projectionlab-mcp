@@ -1,4 +1,5 @@
 use crate::browser::BrowserSession;
+use crate::handle::BrowserHandle;
 use crate::resources::ResourceProvider;
 use crate::sync::SyncManager;
 use crate::tools::doc::{anyhow_err, err, ok_json, ok_text};
@@ -15,13 +16,12 @@ use rmcp::{
 };
 use serde_json::{json, Value as JsonValue};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 /// Main MCP server for ProjectionLab integration
 #[derive(Clone)]
 pub struct ProjectionLabServer {
-    browser: Arc<Mutex<Option<BrowserSession>>>,
+    browser: BrowserHandle,
     sync_manager: Arc<SyncManager>,
     resource_provider: Arc<ResourceProvider>,
     tool_router: ToolRouter<Self>,
@@ -36,7 +36,7 @@ impl Default for ProjectionLabServer {
 #[tool_router]
 impl ProjectionLabServer {
     pub fn new() -> Self {
-        let browser = Arc::new(Mutex::new(None));
+        let browser = BrowserHandle::default();
         let sync_manager = Arc::new(SyncManager::new(browser.clone()));
         let resource_provider = Arc::new(ResourceProvider::new(sync_manager.clone()));
 
@@ -49,29 +49,15 @@ impl ProjectionLabServer {
     }
 
     /// Get a handle to the browser for cleanup on shutdown
-    pub fn browser_handle(&self) -> Arc<Mutex<Option<BrowserSession>>> {
+    pub fn browser_handle(&self) -> BrowserHandle {
         self.browser.clone()
     }
 
-    /// Get the browser session, waiting for background initialization if needed.
+    /// Get the browser session, waiting for it to start if needed.
     async fn get_browser(
         &self,
     ) -> Result<tokio::sync::MutexGuard<'_, Option<BrowserSession>>, McpError> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            {
-                let guard = self.browser.lock().await;
-                if guard.is_some() {
-                    return Ok(guard);
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(err(
-                    "Browser session not initialized after 60s — is Firefox/GeckoDriver available?",
-                ));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
+        self.browser.lock().await.map_err(anyhow_err)
     }
 
     // ---- Raw Plugin API tools ----
@@ -537,6 +523,14 @@ impl ProjectionLabServer {
         plan_accounts::list(&self.sync_manager, params).await
     }
 
+    #[tool(description = "Add an existing Current Finances account to a plan that has its own starting conditions (custom plans), at the account's current balance. ProjectionLab fills in default per-account settings; adjust them with plan_accounts_update. Returns the new plan account event id, which priorities reference as accountId.")]
+    async fn plan_accounts_create(
+        &self,
+        Parameters(params): Parameters<PlanAccountCreateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        plan_accounts::create(&self.sync_manager, params).await
+    }
+
     #[tool(description = "Update a plan's per-account settings (partial). Shared fields (balance, costBasis, name, icon, owner) are written through to the plan's starting conditions (custom plans) and the linked Current Finances account, so one call keeps simulation and dashboard in sync.")]
     async fn plan_accounts_update(
         &self,
@@ -792,7 +786,7 @@ Expenses: expenses_list, expenses_create, expenses_update, expenses_delete\n\
 Income: income_list, income_create, income_update, income_delete\n\
 Priorities: priorities_list, priorities_create, priorities_update, priorities_delete\n\
 Planned assets: plan_assets_list, plan_assets_create, plan_assets_update, plan_assets_delete\n\
-Plan accounts: plan_accounts_list, plan_accounts_update\n\
+Plan accounts: plan_accounts_list, plan_accounts_create, plan_accounts_update\n\
 History: net_worth_history, account_history\n\
 Projections: plans_get_simulation_results, plans_get_year_snapshot, plans_get_report, plans_get_tax_analytics, plans_get_cash_flow, plans_get_estate, plans_get_roth_conversions\n\
 Optimize: plans_get_tax_strategy, plans_update_tax_strategy, plans_optimize_tax_strategy, plans_what_if\n\
@@ -853,26 +847,9 @@ impl ServerHandler for ProjectionLabServer {
     ) -> Result<InitializeResult, McpError> {
         info!("Initializing ProjectionLab MCP Server...");
 
-        let browser = self.browser.clone();
+        self.browser.start();
         let sync = self.sync_manager.clone();
         tokio::spawn(async move {
-            {
-                let mut guard = browser.lock().await;
-                if guard.is_some() {
-                    return;
-                }
-                info!("Creating browser session in background...");
-                match BrowserSession::new().await {
-                    Ok(session) => {
-                        *guard = Some(session);
-                        info!("Browser session ready!");
-                    }
-                    Err(e) => {
-                        error!("Failed to initialize browser session: {}", e);
-                        return;
-                    }
-                }
-            }
             // Surface ProjectionLab changes early rather than as confusing tool failures.
             match crate::compat::run(&sync).await {
                 Ok(report) if report.status == "broken" => error!(

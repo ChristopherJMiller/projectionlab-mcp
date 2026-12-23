@@ -18,7 +18,6 @@ async fn main() -> anyhow::Result<()> {
     let server = ProjectionLabServer::new();
     let browser = server.browser_handle();
 
-    // Clone browser handle for the shutdown hook
     let browser_for_shutdown = browser.clone();
 
     // Register shutdown handler for SIGTERM/SIGINT so browser gets cleaned up
@@ -37,11 +36,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         tracing::info!("Signal received, cleaning up browser...");
-        let mut guard = browser_for_shutdown.lock().await;
-        if let Some(ref mut session) = *guard {
-            session.shutdown().await;
-        }
-        *guard = None;
+        browser_for_shutdown.close().await;
         tracing::info!("Cleanup complete, exiting");
         std::process::exit(0);
     });
@@ -52,11 +47,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Normal MCP session end (stdin closed) — clean up browser
     tracing::info!("MCP session ended, cleaning up...");
-    let mut guard = browser.lock().await;
-    if let Some(ref mut session) = *guard {
-        session.shutdown().await;
-    }
-    *guard = None;
+    browser.close().await;
 
     Ok(())
 }

@@ -179,6 +179,24 @@ function __delta(base, other) {
     return d;
 }
 
+// The balances the exploration starts from. ProjectionLab derives a plan's
+// account events from these: an account left here comes straight back after its
+// event is removed, and an event without an entry here is not simulated.
+function __startingAccounts(ex) {
+    const plan = ex.plan;
+    return plan.startingConditionsType === 'custom' ? plan.startingConditions.accounts : ex.currentFinances.accounts;
+}
+
+function __addStartingAccount(ex, event) {
+    const accounts = __startingAccounts(ex);
+    if (accounts[event.accountId]) return;
+    const source = ex.currentFinances.accounts[event.accountId];
+    if (!source) throw new Error('Adding to accounts needs the accountId of a Current Finances account: ' + event.accountId);
+    const copy = __page(source);
+    for (const k of ['balance', 'costBasis']) if (event[k] !== undefined) copy[k] = event[k];
+    accounts[event.accountId] = copy;
+}
+
 // Apply a scenario to a fresh exploration copy of the selected plan.
 function __applyScenario(ctx, sc) {
     const ex = ctx.ps.startPlanExploration();
@@ -197,11 +215,15 @@ function __applyScenario(ctx, sc) {
             if (!e.id) e.id = window.crypto.randomUUID();
             if (!e.kind && __KIND[ch.section]) e.kind = __KIND[ch.section];
             list.push(e);
+            if (ch.section === 'accounts') __addStartingAccount(ex, e);
             continue;
         }
         const i = list.findIndex(e => e.id === ch.id);
         if (i < 0) throw new Error('Event not found in ' + ch.section + ': ' + ch.id);
-        if (ch.remove) list.splice(i, 1); else merge(list[i], ch.patch);
+        if (ch.remove) {
+            const [gone] = list.splice(i, 1);
+            if (ch.section === 'accounts') delete __startingAccounts(ex)[gone.accountId];
+        } else merge(list[i], ch.patch);
     }
     for (const ch of sc.milestones || []) {
         const m = (plan.milestones || []).find(m => m.id === ch.id);

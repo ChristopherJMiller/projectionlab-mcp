@@ -268,6 +268,15 @@ pub struct PlanEventCreateParams {
     pub data: JsonMap<String, JsonValue>,
 }
 
+/// Parameters for adding a Current Finances account to a plan
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct PlanAccountCreateParams {
+    /// The ID of the plan to add the account to
+    pub plan_id: String,
+    /// The ID of the Current Finances account (from accounts_list)
+    pub account_id: String,
+}
+
 /// Parameters for updating an event in a plan
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct PlanEventUpdateParams {

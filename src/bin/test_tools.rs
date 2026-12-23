@@ -12,13 +12,13 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use projectionlab_mcp::browser::BrowserSession;
+use projectionlab_mcp::handle::BrowserHandle;
 use projectionlab_mcp::sync::SyncManager;
 use projectionlab_mcp::tools::params::*;
 use projectionlab_mcp::tools::plan_events::Section;
 use projectionlab_mcp::tools::{accounts, analysis, history, plan_accounts, plan_events, plans};
 use rmcp::model::CallToolResult;
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
 
 const TEST_PLAN_PREFIX: &str = "__mcp_test_";
 
@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
 
     eprintln!("Starting browser session...");
     let session = BrowserSession::new().await?;
-    let browser = Arc::new(tokio::sync::Mutex::new(Some(session)));
+    let browser = BrowserHandle::from_session(session);
     let sync = SyncManager::new(browser.clone());
 
     let outcome = run(&sync).await;
@@ -64,9 +64,7 @@ async fn main() -> Result<()> {
     if let Err(e) = cleanup_test_plans(&sync).await {
         eprintln!("!! cleanup failed: {:#}", e);
     }
-    if let Some(mut s) = browser.lock().await.take() {
-        s.shutdown().await;
-    }
+    browser.close().await;
 
     match outcome {
         Ok(()) => {
@@ -260,6 +258,45 @@ async fn run(sync: &SyncManager) -> Result<()> {
         eprintln!("  write-through OK ({} = {})", linked["name"], balance);
     } else {
         eprintln!("  no linked plan account; skipped");
+    }
+
+    step!("6b. Add an account to the plan, remove it in a what-if");
+    let data = sync.get_data().await?;
+    let plan = data.find_plan(&plan_id).context("test plan")?;
+    let in_plan: Vec<&str> = plan.accounts.events.iter().filter_map(|e| e.get_str("accountId")).collect();
+    let candidate = data
+        .current_finances()
+        .accounts
+        .values()
+        .filter(|a| a.kind == "account" && !a.is_archived() && a.balance.unwrap_or(0.0) > 1.0)
+        .find(|a| !in_plan.contains(&a.id.as_str()))
+        .map(|a| (a.id.clone(), a.balance));
+    let custom = plan.uses_custom_starting_conditions();
+    drop(data);
+    if let (true, Some((account_id, balance))) = (custom, candidate) {
+        let create = || plan_accounts::create(sync, PlanAccountCreateParams { plan_id: plan_id.clone(), account_id: account_id.clone() });
+        let created = payload(create().await)?;
+        let event_id = created["id"].as_str().context("plan account id")?.to_string();
+        ensure!(created["event"]["investmentGrowthType"].is_string(), "defaults not filled in: {}", created);
+        ensure!(create().await.is_err(), "adding the same account twice should fail");
+        let listed = payload(plan_accounts::list(sync, PlanEventsListParams { plan_id: plan_id.clone() }).await)?;
+        let row = listed["accounts"].as_array().and_then(|a| a.iter().find(|e| e["id"] == json!(event_id))).cloned().context("new plan account not listed")?;
+        ensure!(row["planStartingBalance"].as_f64() == balance, "wrong starting balance: {}", row);
+
+        let wi = payload(analysis::what_if(sync, WhatIfParams { plan_id: plan_id.clone(), scenarios: vec![WhatIfScenario {
+            name: "Without the new account".into(), description: None, variables: None, withdrawal_strategy: None,
+            events: Some(vec![WhatIfEventChange { section: "accounts".into(), id: Some(event_id.clone()), patch: None, add: None, remove: true }]),
+            milestones: None, accounts: None,
+        }] }).await)?;
+        let delta = wi["scenarios"][0]["vsBaseline"]["finalNetWorth"].as_f64().unwrap_or(0.0);
+        ensure!(delta.abs() > 1.0, "removing an account did not change the projection: {}", wi["scenarios"][0]["vsBaseline"]);
+        sync.invalidate().await;
+        let data = sync.get_data().await?;
+        ensure!(data.current_finances().find(&account_id).and_then(|a| a.balance) == balance, "what-if changed Current Finances");
+        ensure!(data.find_plan(&plan_id).is_some_and(|p| p.accounts.events.iter().any(|e| e.id == event_id)), "what-if removal leaked into the saved plan");
+        eprintln!("  added; duplicate refused; what-if removal changes the projection and saves nothing");
+    } else {
+        eprintln!("  no eligible account or not a custom plan; skipped");
     }
 
     step!("7. Projections and analysis");

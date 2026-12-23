@@ -1,4 +1,5 @@
 use crate::browser::BrowserSession;
+use crate::handle::BrowserHandle;
 use crate::models::{parse_export, FullExport};
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
@@ -10,18 +11,13 @@ use tracing::{debug, info};
 /// Cache time-to-live in seconds
 const CACHE_TTL_SECS: u64 = 30;
 
-/// How long to wait for the browser session to initialize before giving up
-const BROWSER_READY_TIMEOUT_SECS: u64 = 60;
-
-type SharedBrowser = Arc<tokio::sync::Mutex<Option<BrowserSession>>>;
-
 /// Manages synchronization and caching of ProjectionLab data.
 ///
 /// Reads go through a short-lived cache of the `exportData` result, kept both
 /// as raw JSON (the source of truth for writes, so round trips are lossless)
 /// and as a parsed `FullExport` (for convenient typed reads).
 pub struct SyncManager {
-    browser: SharedBrowser,
+    browser: BrowserHandle,
     cached_data: Arc<RwLock<Option<CachedData>>>,
 }
 
@@ -32,7 +28,7 @@ struct CachedData {
 }
 
 impl SyncManager {
-    pub fn new(browser: SharedBrowser) -> Self {
+    pub fn new(browser: BrowserHandle) -> Self {
         Self {
             browser,
             cached_data: Arc::new(RwLock::new(None)),
@@ -98,27 +94,8 @@ impl SyncManager {
         cache.as_ref().map(|c| c.cached_at.elapsed())
     }
 
-    /// Wait for the browser session to be initialized (it starts in a background task).
-    async fn wait_for_browser(&self) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(BROWSER_READY_TIMEOUT_SECS);
-        loop {
-            if self.browser.lock().await.is_some() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                anyhow::bail!(
-                    "Browser session not initialized after {}s — is Firefox/GeckoDriver available?",
-                    BROWSER_READY_TIMEOUT_SECS
-                );
-            }
-            debug!("Waiting for browser session to initialize...");
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
-
     async fn lock_browser(&self) -> Result<tokio::sync::MutexGuard<'_, Option<BrowserSession>>> {
-        self.wait_for_browser().await?;
-        Ok(self.browser.lock().await)
+        self.browser.lock().await
     }
 
     /// Call a Plugin API method (read-only; does not touch the cache).

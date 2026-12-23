@@ -70,20 +70,9 @@ cargo build --release
 
 ## Setup
 
-### 1. Start GeckoDriver
+### 1. Install Firefox and GeckoDriver
 
-The server expects GeckoDriver to be running on `http://localhost:4444`:
-
-```bash
-# In a separate terminal
-geckodriver
-```
-
-Or if using Nix:
-
-```bash
-nix develop -c geckodriver
-```
+Both must be on `PATH`. The server starts its own GeckoDriver on a free port, so there is nothing to run separately.
 
 ### 2. Enable ProjectionLab Plugins
 
@@ -109,6 +98,8 @@ The server speaks MCP over **stdio**. `run-mcp.sh` builds quietly and execs the 
 ```
 
 On first connection the server launches Firefox with a persistent profile (`~/.local/share/projectionlab-mcp/firefox-profile`). If the saved session is still valid it stays headless; otherwise a visible window opens for you to log in. It then reads your Plugin API key from the plugins settings page and is ready for tool calls.
+
+Only one server can use the profile at a time (`server.lock` next to it). A second one reports the PID of the first. If a server was killed before it could clean up, the next start stops the Firefox it left on that profile (Linux only); your own Firefox uses a different profile and is never touched. If startup fails, the next tool call reports why and retries.
 
 ## ProjectionLab V5 data model
 
@@ -138,7 +129,7 @@ Call `schema_help` with `topic: "topics"` for field-level docs (`v5_changes` sum
 | Income | `income_list`, `income_create`, `income_update`, `income_delete` |
 | Priorities | `priorities_list`, `priorities_create`, `priorities_update`, `priorities_delete` |
 | Planned assets | `plan_assets_list`, `plan_assets_create`, `plan_assets_update`, `plan_assets_delete` |
-| Plan accounts | `plan_accounts_list`, `plan_accounts_update` (writes shared fields through to Current Finances) |
+| Plan accounts | `plan_accounts_list`, `plan_accounts_create` (adds a Current Finances account to a custom plan), `plan_accounts_update` (writes shared fields through to Current Finances) |
 | History | `net_worth_history`, `account_history` (ProjectionLab records history automatically when values change) |
 | Projections | `plans_get_simulation_results`, `plans_get_year_snapshot`, `plans_get_report` (Reports), `plans_get_tax_analytics`, `plans_get_cash_flow`, `plans_get_estate`, `plans_get_roth_conversions` |
 | Optimize | `plans_get_tax_strategy`, `plans_update_tax_strategy`, `plans_optimize_tax_strategy` (strategy on/off and bracket comparisons), `plans_what_if` (any unsaved changes vs. the saved plan) |
@@ -197,13 +188,13 @@ src/
 
 ## Troubleshooting
 
-### "Failed to connect to GeckoDriver"
+### "Failed to start GeckoDriver"
 
-Ensure GeckoDriver is running on port 4444:
+Make sure `geckodriver` is on `PATH`.
 
-```bash
-geckodriver --port 4444
-```
+### "The ProjectionLab browser profile is in use by another projectionlab-mcp process"
+
+Another MCP client session has it. Close that session (or stop the PID in the message), then try again.
 
 ### "Login timeout: User did not log in within 300 seconds"
 
@@ -219,7 +210,7 @@ The API key extraction uses multiple strategies. If it fails:
 
 ### Browser doesn't close properly
 
-The browser session is managed by Rust's RAII (Drop trait), but if the server crashes, Firefox may stay open. Manually close it or kill the geckodriver process.
+If the server is killed, its Firefox may stay open until the next start, which stops it.
 
 ## Security Considerations
 

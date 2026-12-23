@@ -21,6 +21,9 @@ MCP server (Rust, stdio) that drives a logged-in ProjectionLab web session throu
 - **Verify structural writes.** ProjectionLab normalizes on commit and can silently drop things (e.g. a second `debt` expense for the same `debtId`). Creates/deletes re-read the export and fail loudly.
 - `restorePlans` replaces *all* plans (omitted plans are deleted). `restoreCurrentFinances` *merges* accounts (it cannot delete); removal = archive (`archivedOn`).
 - Balance changes go through `updateAccountValues`, which records history.
+- **A plan's `accounts.events` are derived from its starting balances** (`startingConditions.accounts` for custom plans, Current Finances otherwise). Add or remove an account there; the app creates the event with its own defaults, and re-creates an event whose balance entry is still present.
+- **Wait for data, not page load.** Startup passes through `/login` and `/login/loading` even when logged in, and the plugin API exists before the user's data does. `wait_for_app` defines ready; an export taken earlier is empty, and writing it back would delete plans.
+- **Browser lifecycle:** `BrowserSession` owns the profile lock, GeckoDriver (its own, on a free port) and Firefox. Clients SIGKILL the server about 500ms after asking it to exit, so cleanup at exit can't be relied on; `procs::reclaim_profile` stops leftovers at the next start, and only while holding the lock. Go through `BrowserHandle`; never hold its session lock during startup.
 - Simulation tools select plans via the plan store (`selectPlan`) and restore the previous selection; routes no longer carry plan ids.
 - The server instructions (`INSTRUCTIONS` in `server.rs`) and the README tool table must list exactly the registered tools — tests enforce this.
 

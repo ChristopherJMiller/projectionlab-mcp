@@ -1,16 +1,24 @@
+use crate::procs;
 use anyhow::{Context, Result};
 use backoff::{backoff::Backoff, ExponentialBackoffBuilder};
 use serde_json::Value;
+use std::fs::{File, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thirtyfour::common::capabilities::desiredcapabilities::PageLoadStrategy;
+use thirtyfour::common::capabilities::firefox::FirefoxPreferences;
 use thirtyfour::prelude::*;
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
 const PROJECTIONLAB_URL: &str = "https://app.projectionlab.com";
-const PLUGINS_SETTINGS_URL: &str = "https://app.projectionlab.com/settings/plugins";
+const PLUGINS_SETTINGS_PATH: &str = "/settings/plugins";
 const LOGIN_WAIT_TIMEOUT_SECS: u64 = 300; // 5 minutes for user to log in
-const GECKODRIVER_URL: &str = "http://localhost:4444";
-const GECKODRIVER_PORT: u16 = 4444;
+/// GeckoDriver itself gives up on Firefox after 60s; this is a backstop.
+const FIREFOX_LAUNCH_TIMEOUT: Duration = Duration::from_secs(75);
+/// How long to wait for a previous server to finish shutting down.
+const PROFILE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ask ProjectionLab's `appDataSaving` store to persist pending changes and
 /// wait until nothing is left unsaved.
@@ -42,25 +50,108 @@ const FLUSH_PENDING_SAVES_JS: &str = r#"
     })().then(r => callback(r), e => callback({"__error": (e && e.message) || String(e)}));
 "#;
 
+/// How long the app may take to load the user's data.
+const APP_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a login page must stay up before we believe it. A logged-in user
+/// passes through `/login` and `/login/loading` while their data loads.
+const LOGGED_OUT_AFTER: Duration = Duration::from_secs(8);
+
+/// Where the app is, and whether the user's data is loaded. Reading before then
+/// returns an empty export, and `restorePlans` with one would delete every plan.
+const APP_PROBE_JS: &str = r#"
+    const app = document.querySelector('#app');
+    const gp = app && app.__vue_app__ && app.__vue_app__.config.globalProperties;
+    const stores = gp && gp.$pinia && gp.$pinia._s;
+    const loading = stores && stores.get('appDataLoading');
+    return {
+        path: location.pathname,
+        loaded: !!window.projectionlabPluginAPI && !!(stores && stores.get('plan')) && !(loading && loading.loadingProfileData),
+    };
+"#;
+
+#[derive(Debug, PartialEq)]
+enum AppState {
+    Loading,
+    LoginPage,
+    Ready,
+}
+
+fn app_state(probe: &Value) -> AppState {
+    let path = probe.get("path").and_then(Value::as_str).unwrap_or("/");
+    let on_login = ["/login", "/auth", "/signin"].iter().any(|p| path.starts_with(p));
+    if on_login && path != "/login/loading" {
+        AppState::LoginPage
+    } else if !on_login && path != "/" && probe.get("loaded") == Some(&Value::Bool(true)) {
+        AppState::Ready
+    } else {
+        AppState::Loading
+    }
+}
+
 /// Returns the path to the persistent Firefox profile directory.
 /// Session cookies and login state survive between launches.
-fn profile_dir() -> std::path::PathBuf {
+fn profile_dir() -> PathBuf {
     let dir = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."))
         .join("projectionlab-mcp")
         .join("firefox-profile");
     std::fs::create_dir_all(&dir).ok();
     dir
 }
 
+/// Exclusive ownership of the Firefox profile. The OS releases it when the
+/// process dies, however it dies, so while we hold it any other Firefox on the
+/// profile is a leftover.
+struct ProfileLock {
+    _file: File,
+}
+
+impl ProfileLock {
+    async fn acquire(path: &Path, timeout: Duration) -> Result<Self> {
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("Failed to open {}", path.display()))?;
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if started.elapsed() < timeout => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let pid = std::fs::read_to_string(path).unwrap_or_default();
+                    anyhow::bail!(
+                        "The ProjectionLab browser profile is in use by another projectionlab-mcp process (PID {}). Close that session, then try again.",
+                        pid.trim()
+                    );
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("Failed to lock {}", path.display()))
+                }
+            }
+        }
+        // Only for the error message above; the lock itself is what counts.
+        file.set_len(0)?;
+        write!(file, "{}", std::process::id())?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Manages the Firefox browser session for interacting with ProjectionLab
 pub struct BrowserSession {
     driver: Option<WebDriver>,
     api_key: Option<String>,
-    /// Optional GeckoDriver child process (if we started it)
     geckodriver_process: Option<Child>,
+    geckodriver_url: String,
+    profile: PathBuf,
     /// Last path navigated to (for skipping redundant navigations)
     last_navigated_path: Option<String>,
+    /// Declared last so it is released only after everything else is dropped.
+    _profile_lock: ProfileLock,
 }
 
 impl BrowserSession {
@@ -68,89 +159,126 @@ impl BrowserSession {
     ///
     /// Strategy:
     /// 1. Launch headless Firefox with persistent profile
-    /// 2. Navigate to ProjectionLab — if session cookies are valid, we're logged in
+    /// 2. Navigate to ProjectionLab — if the saved session is valid, we're logged in
     /// 3. If login is needed, quit headless, relaunch visible for manual login, then quit and relaunch headless
     pub async fn new() -> Result<Self> {
-        let geckodriver_process = Self::ensure_geckodriver_running().await?;
         let profile = profile_dir();
-        let profile_str = profile.to_str().context("Non-UTF8 profile path")?.to_string();
+        info!("Using Firefox profile: {}", profile.display());
 
-        info!("Using Firefox profile: {}", profile_str);
+        let lock_path = profile.with_file_name("server.lock");
+        let profile_lock = ProfileLock::acquire(&lock_path, PROFILE_LOCK_TIMEOUT).await?;
+        procs::reclaim_profile(&profile).await?;
+
+        let (geckodriver_process, geckodriver_url) = Self::start_geckodriver().await?;
+        // Built before Firefox launches so that any failure from here on, or
+        // cancellation, goes through this session's cleanup.
+        let mut session = Self {
+            driver: None,
+            api_key: None,
+            geckodriver_process: Some(geckodriver_process),
+            geckodriver_url,
+            profile,
+            last_navigated_path: None,
+            _profile_lock: profile_lock,
+        };
+        match session.connect().await {
+            Ok(()) => Ok(session),
+            Err(e) => {
+                session.shutdown().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn connect(&mut self) -> Result<()> {
+        let session = self;
 
         // Step 1: Try headless first
         info!("Launching headless Firefox...");
-        let driver = Self::launch_firefox(&profile_str, true).await?;
-
-        let mut session = Self {
-            driver: Some(driver),
-            api_key: None,
-            geckodriver_process,
-            last_navigated_path: None,
-        };
+        session.driver = Some(session.launch_firefox(true).await?);
 
         // Step 2: Check if we're already logged in
         session.driver()?.goto(PROJECTIONLAB_URL).await?;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-
-        let logged_in = session.check_logged_in().await;
-
-        if !logged_in {
+        if session.wait_for_app().await? {
+            info!("Session still valid, staying headless");
+            session.read_api_key().await?;
+        } else {
             // Step 3: Need manual login — switch to visible browser
-            info!("Session expired, launching visible browser for login...");
-
-            // Quit headless
-            if let Some(driver) = session.driver.take() {
-                let _ = driver.quit().await;
-            }
-
-            // Launch visible
-            let driver = Self::launch_firefox(&profile_str, false).await?;
-            session.driver = Some(driver);
-
+            info!("Not logged in, launching visible browser for login...");
+            session.quit_firefox().await;
+            session.driver = Some(session.launch_firefox(false).await?);
             session.driver()?.goto(PROJECTIONLAB_URL).await?;
 
             info!("Please log in to ProjectionLab in the browser window.");
             session.wait_for_login().await?;
-            info!("Login detected!");
+            session.read_api_key().await?;
 
-            // Get API key while visible
-            session.driver()?.goto(PLUGINS_SETTINGS_URL).await?;
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            session.api_key = Some(session.extract_api_key().await?);
-            info!("API key retrieved successfully!");
-
-            // Quit visible, relaunch headless
             info!("Switching back to headless...");
-            if let Some(driver) = session.driver.take() {
-                let _ = driver.quit().await;
-            }
-
-            let driver = Self::launch_firefox(&profile_str, true).await?;
-            session.driver = Some(driver);
-
-            // Navigate to app
+            session.quit_firefox().await;
+            session.driver = Some(session.launch_firefox(true).await?);
             session.driver()?.goto(PROJECTIONLAB_URL).await?;
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        } else {
-            info!("Session still valid, staying headless");
-
-            // Get API key
-            session.driver()?.goto(PLUGINS_SETTINGS_URL).await?;
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            session.api_key = Some(session.extract_api_key().await?);
-            info!("API key retrieved successfully!");
-
-            // Navigate back to app
-            session.driver()?.goto(PROJECTIONLAB_URL).await?;
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            anyhow::ensure!(session.wait_for_app().await?, "Logged in, but the session was not kept");
         }
 
         info!("Ready for API calls (headless)");
-        Ok(session)
+        Ok(())
+    }
+
+    async fn quit_firefox(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            let _ = driver.quit().await;
+        }
+    }
+
+    /// Read the Plugin API key from the settings page, then return home.
+    async fn read_api_key(&mut self) -> Result<()> {
+        self.navigate_to(PLUGINS_SETTINGS_PATH).await?;
+        let started = std::time::Instant::now();
+        let key = loop {
+            match self.extract_api_key().await {
+                Ok(key) => break key,
+                Err(e) if started.elapsed() > Duration::from_secs(20) => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        };
+        self.api_key = Some(key);
+        info!("API key retrieved successfully!");
+        self.navigate_to_home().await
+    }
+
+    /// Wait until the app has loaded the user's data. Returns false if it
+    /// settles on a login page instead.
+    async fn wait_for_app(&self) -> Result<bool> {
+        let started = std::time::Instant::now();
+        let mut on_login_since = None;
+        loop {
+            // Scripts can fail while a page is being replaced; keep polling.
+            let state = match self.execute_js(APP_PROBE_JS).await {
+                Ok(probe) => app_state(&probe),
+                Err(_) => AppState::Loading,
+            };
+            match state {
+                AppState::Ready => return Ok(true),
+                AppState::LoginPage => {
+                    let since = on_login_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() > LOGGED_OUT_AFTER {
+                        return Ok(false);
+                    }
+                }
+                AppState::Loading => on_login_since = None,
+            }
+            anyhow::ensure!(
+                started.elapsed() < APP_LOAD_TIMEOUT,
+                "ProjectionLab did not finish loading within {}s",
+                APP_LOAD_TIMEOUT.as_secs()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     /// Launch a Firefox instance (headless or visible)
-    async fn launch_firefox(profile_path: &str, headless: bool) -> Result<WebDriver> {
+    async fn launch_firefox(&self, headless: bool) -> Result<WebDriver> {
+        let profile_path = self.profile.to_str().context("Non-UTF8 profile path")?;
         let mut caps = DesiredCapabilities::firefox();
         caps.add_arg("-profile")?;
         caps.add_arg(profile_path)?;
@@ -158,9 +286,19 @@ impl BrowserSession {
             caps.add_arg("-headless")?;
         }
 
-        let driver = WebDriver::new(GECKODRIVER_URL, caps)
+        // ProjectionLab's offline service worker keeps every release it has cached
+        // (12K files in one profile), which stalled page loads and fetches for 30s.
+        let mut prefs = FirefoxPreferences::new();
+        prefs.set("dom.serviceWorkers.enabled", false)?;
+        caps.set_preferences(prefs)?;
+        // wait_for_app checks readiness, so there is no need to wait for `load`.
+        caps.set_page_load_strategy(PageLoadStrategy::Eager)?;
+
+        let launch = WebDriver::new(&self.geckodriver_url, caps);
+        let driver = tokio::time::timeout(FIREFOX_LAUNCH_TIMEOUT, launch)
             .await
-            .context("Failed to connect to GeckoDriver")?;
+            .context("Timed out launching Firefox")?
+            .context("Failed to launch Firefox through GeckoDriver")?;
         // Scenario comparisons and Monte Carlo runs exceed WebDriver's 30s default.
         driver
             .set_script_timeout(Duration::from_secs(600))
@@ -170,75 +308,45 @@ impl BrowserSession {
         Ok(driver)
     }
 
-    /// Check if the current page indicates a logged-in state
-    async fn check_logged_in(&self) -> bool {
-        match self.driver().and_then(|d| Ok(d.current_url())) {
-            Ok(fut) => match fut.await {
-                Ok(url) => {
-                    let url_str = url.as_str();
-                    let logged_in = url_str.contains("app.projectionlab.com")
-                        && !url_str.contains("/login")
-                        && !url_str.contains("/auth")
-                        && !url_str.contains("/signin");
-                    info!("Login check: url={}, logged_in={}", url_str, logged_in);
-                    logged_in
-                }
-                Err(e) => {
-                    warn!("Failed to check URL: {}", e);
-                    false
-                }
-            },
-            Err(e) => {
-                warn!("Driver not available: {}", e);
-                false
-            }
+    /// Start our own GeckoDriver on a free port. An instance already running
+    /// elsewhere is never reused: it may be a leftover bound to another Firefox.
+    async fn start_geckodriver() -> Result<(Child, String)> {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .context("Failed to find a free port for GeckoDriver")?
+            .port();
+        info!("Starting GeckoDriver on port {}...", port);
+
+        let mut command = Command::new("geckodriver");
+        // Have the kernel stop it if we are SIGKILLed; nothing else would.
+        // SAFETY: prctl is async-signal-safe and touches no shared state.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
         }
-    }
-
-    /// Ensures GeckoDriver is running, starting it if necessary
-    /// Returns Some(Child) if we started it, None if it was already running
-    async fn ensure_geckodriver_running() -> Result<Option<Child>> {
-        // Check if GeckoDriver is already running by attempting to connect
-        if Self::is_geckodriver_running().await {
-            info!("GeckoDriver is already running on port {}", GECKODRIVER_PORT);
-            return Ok(None);
-        }
-
-        info!("Starting GeckoDriver on port {}...", GECKODRIVER_PORT);
-
-        // Start GeckoDriver as a child process
-        let child = Command::new("geckodriver")
-            .arg("--port")
-            .arg(GECKODRIVER_PORT.to_string())
-            .stdout(std::process::Stdio::null()) // Suppress stdout
-            .stderr(std::process::Stdio::null()) // Suppress stderr
+        let mut child = command
+            .args(["--port", &port.to_string()])
+            .stdin(std::process::Stdio::null()) // Keep it off the MCP transport
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .context("Failed to start GeckoDriver. Is it installed?")?;
 
-        info!("GeckoDriver started successfully (PID: {:?})", child.id());
-
-        // Give GeckoDriver a moment to start up
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        // Verify it's running
-        for i in 0..10 {
-            if Self::is_geckodriver_running().await {
-                info!("GeckoDriver is ready");
-                return Ok(Some(child));
+        for _ in 0..50 {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("GeckoDriver exited during startup ({status})");
             }
-            if i < 9 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                info!("GeckoDriver is ready (PID: {:?})", child.id());
+                return Ok((child, format!("http://127.0.0.1:{port}")));
             }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-
         anyhow::bail!("GeckoDriver started but didn't become ready in time")
-    }
-
-    /// Checks if GeckoDriver is running by attempting a simple TCP connection
-    async fn is_geckodriver_running() -> bool {
-        tokio::net::TcpStream::connect(("127.0.0.1", GECKODRIVER_PORT))
-            .await
-            .is_ok()
     }
 
     /// Get a reference to the WebDriver, or error if shutdown was called.
@@ -248,7 +356,7 @@ impl BrowserSession {
             .context("Browser session has been shut down")
     }
 
-    /// Waits for the user to log in by periodically checking the URL without navigating away
+    /// Waits for the user to log in by periodically checking the page without navigating away
     async fn wait_for_login(&self) -> Result<()> {
         let start = std::time::Instant::now();
         let timeout = Duration::from_secs(LOGIN_WAIT_TIMEOUT_SECS);
@@ -271,25 +379,14 @@ impl BrowserSession {
                 anyhow::bail!("Login timeout: User did not log in within {} seconds", LOGIN_WAIT_TIMEOUT_SECS);
             }
 
-            // Check current URL without navigating
-            match self.driver()?.current_url().await {
-                Ok(url) => {
+            match self.execute_js(APP_PROBE_JS).await {
+                Ok(probe) => {
                     // Reset failure counter on success
                     consecutive_failures = 0;
                     backoff.reset();
 
-                    let url_str = url.as_str();
-
-                    // Check if we're on a logged-in page (not on login/auth pages)
-                    // Look for indicators that we're logged in:
-                    // - Not on /login or /auth pages
-                    // - On app.projectionlab.com (not redirected elsewhere)
-                    if url_str.contains("app.projectionlab.com")
-                        && !url_str.contains("/login")
-                        && !url_str.contains("/auth")
-                        && !url_str.contains("/signin") {
-
-                        info!("Login detected - user is on: {}", url_str);
+                    if app_state(&probe) == AppState::Ready {
+                        info!("Login detected!");
                         return Ok(());
                     }
 
@@ -299,13 +396,13 @@ impl BrowserSession {
                 Err(e) => {
                     consecutive_failures += 1;
                     warn!(
-                        "Error checking current URL (attempt {}/{}): {}",
+                        "Error checking the page (attempt {}/{}): {}",
                         consecutive_failures, MAX_FAILURES, e
                     );
 
                     if consecutive_failures >= MAX_FAILURES {
                         anyhow::bail!(
-                            "Failed to check URL {} times consecutively. Browser may have crashed or become unresponsive.",
+                            "Failed to check the page {} times consecutively. Browser may have crashed or become unresponsive.",
                             MAX_FAILURES
                         );
                     }
@@ -339,11 +436,9 @@ impl BrowserSession {
                 }
 
                 // Try to get value attribute for inputs
-                if let Ok(value) = element.attr("value").await {
-                    if let Some(v) = value {
-                        if !v.is_empty() && v.len() > 10 {
-                            return Ok(v);
-                        }
+                if let Ok(Some(v)) = element.attr("value").await {
+                    if v.len() > 10 {
+                        return Ok(v);
                     }
                 }
             }
@@ -498,11 +593,17 @@ impl BrowserSession {
             info!("Already on path: {}, skipping navigation", path);
             return Ok(());
         }
-        let url = format!("{}{}", PROJECTIONLAB_URL, path);
-        info!("Navigating to: {}", url);
-        self.driver()?.goto(&url).await?;
-        // Give the SPA time to route and render
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        info!("Navigating to: {}", path);
+        // Route inside the app: a full page load is slow and drops app state.
+        let script = format!(
+            r#"
+            const callback = arguments[arguments.length - 1];
+            const router = document.querySelector('#app').__vue_app__.config.globalProperties.$router;
+            router.push({}).then(() => setTimeout(() => callback(null), 500), e => callback({{"__error": String(e)}}));
+            "#,
+            serde_json::to_string(path)?
+        );
+        self.execute_js_async(&script).await?;
         self.last_navigated_path = Some(path.to_string());
         Ok(())
     }
@@ -582,32 +683,57 @@ impl BrowserSession {
             }
         }
 
-        // Kill GeckoDriver if we started it
-        if let Some(ref mut child) = self.geckodriver_process {
-            if let Some(pid) = child.id() {
-                info!("Stopping GeckoDriver (PID: {})...", pid);
-                if let Err(e) = child.kill().await {
-                    warn!("Error killing GeckoDriver: {}", e);
-                } else {
-                    info!("GeckoDriver stopped");
-                }
+        // Covers a Firefox that ignored the quit or never finished launching.
+        if let Err(e) = procs::reclaim_profile(&self.profile).await {
+            warn!("{:#}", e);
+        }
+
+        if let Some(mut child) = self.geckodriver_process.take() {
+            match child.kill().await {
+                Ok(()) => info!("GeckoDriver stopped"),
+                Err(e) => warn!("Error killing GeckoDriver: {}", e),
             }
         }
-        // Mark as None so Drop doesn't try again
-        self.geckodriver_process = None;
     }
 }
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        // If we started GeckoDriver and shutdown() wasn't called, best-effort cleanup.
-        if let Some(child) = &mut self.geckodriver_process {
-            if let Some(pid) = child.id() {
-                info!("BrowserSession dropped - stopping GeckoDriver (PID: {})...", pid);
-                if let Err(e) = child.start_kill() {
-                    warn!("Error killing GeckoDriver: {}", e);
-                }
-            }
+        // Dropped without shutdown() (e.g. startup was cancelled). GeckoDriver
+        // is killed on drop, but that alone would leave its Firefox running.
+        if self.geckodriver_process.is_some() {
+            procs::terminate_profile_users(&self.profile);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_is_ready_only_after_data_loads() {
+        let state = |path: &str, loaded: bool| app_state(&serde_json::json!({"path": path, "loaded": loaded}));
+        // The sequence a logged-in user goes through at startup.
+        assert_eq!(state("/", false), AppState::Loading);
+        assert_eq!(state("/login", false), AppState::LoginPage);
+        assert_eq!(state("/login/loading", false), AppState::Loading);
+        assert_eq!(state("/login/loading", true), AppState::Loading);
+        assert_eq!(state("/home", false), AppState::Loading);
+        assert_eq!(state("/home", true), AppState::Ready);
+        // Logged out.
+        assert_eq!(state("/login/sign-up", true), AppState::LoginPage);
+        assert_eq!(app_state(&Value::Null), AppState::Loading);
+    }
+
+    #[tokio::test]
+    async fn profile_lock_is_exclusive_and_released_on_drop() {
+        let path = std::env::temp_dir().join(format!("projectionlab-mcp-lock-{}", std::process::id()));
+        let first = ProfileLock::acquire(&path, Duration::ZERO).await.unwrap();
+        let e = ProfileLock::acquire(&path, Duration::ZERO).await.err().unwrap().to_string();
+        assert!(e.contains(&std::process::id().to_string()), "{e}");
+        drop(first);
+        ProfileLock::acquire(&path, Duration::ZERO).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 }

@@ -443,7 +443,7 @@ fn priority() -> serde_json::Value {
 
 fn plan_account() -> serde_json::Value {
     json!({
-        "description": "Per-plan settings for a Current Finances account (plan.accounts.events, kind 'account'), linked by accountId. Edit with plan_accounts_update.",
+        "description": "Per-plan settings for a Current Finances account (plan.accounts.events, kind 'account'), linked by accountId. Add an account to a custom plan with plan_accounts_create; edit with plan_accounts_update.",
         "fields": {
             "accountId": "id of the linked Current Finances account",
             "balance / costBasis": "starting values; plan_accounts_update writes these through to Current Finances (and the plan's own startingConditions for custom plans)",
